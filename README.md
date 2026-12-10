@@ -99,6 +99,21 @@ Translates spoken English rules (`Rule Language §1.7`) deterministically in sub
 
 ---
 
+## LLM Fallback (optional)
+
+Rules the deterministic compiler is unsure about (an unrecognised phrase, or leftover English where a value should be) are sent to an LLM through any OpenAI-compatible chat API. The reply is validated against the keyword table before use; anything invalid, slow or failing falls back to the deterministic result. Translations are cached by exact rule text and run before the event waits for its turn.
+
+| Env var | Default | Meaning |
+|---|---|---|
+| `LLM_API_KEY` or `HF_TOKEN` | — | Enables the fallback. Without it no LLM is called. |
+| `LLM_BASE_URL` | `https://router.huggingface.co/v1` | OpenAI-compatible endpoint. |
+| `LLM_MODEL` | `Qwen/Qwen2.5-72B-Instruct` | Model name. |
+| `LLM_MODE` | `fallback` | `fallback` (uncertain rules only), `always`, or `off`. |
+| `LLM_BUDGET_S` | `5.0` | Max seconds spent translating one ruleset (request limit is 8 s). |
+
+`GET /llm/status?token=<LOG_TOKEN>` shows the configuration and every cached translation. LLM calls are logged to stdout with the prefix `LLM `.
+Compare the two translators on the phrasing set: `HF_TOKEN=... python tools/compare_llm.py`.
+
 ## Traffic Log
 
 Every `POST /decide` call is logged as one JSON line: arrival time, latency (`ms`), `session_id`, `seq`, `type`, the full request, the HTTP status and the response body (unparseable bodies are kept as `raw`).

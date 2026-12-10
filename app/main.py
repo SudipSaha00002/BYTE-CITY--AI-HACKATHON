@@ -10,6 +10,7 @@ from typing import Any, Optional
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse
 
+from app import llm
 from app.models import ValidationError, validate_event
 from app.session import SessionManager
 
@@ -58,6 +59,19 @@ async def health() -> JSONResponse:
     return JSONResponse(status_code=200, content={"status": "ok"})
 
 
+@app.get("/llm/status")
+async def llm_status(request: Request) -> JSONResponse:
+    """LLM fallback configuration and cache (no secrets). Needs ?token=<LOG_TOKEN>."""
+    if not _authorised(request):
+        return JSONResponse(status_code=404, content={"error": "NOT_FOUND"})
+    from app.compiler import LLM_OVERRIDES
+    return JSONResponse(content={
+        "enabled": llm.enabled(), "mode": llm.MODE, "model": llm.MODEL, "base_url": llm.BASE_URL,
+        "budget_s": llm.BUDGET_S, "translated": len(LLM_OVERRIDES), "failed": len(llm._FAILED),
+        "rules": [{"text": t, "rule": r} for t, r in LLM_OVERRIDES.items()],
+    })
+
+
 @app.post("/decide")
 async def decide(request: Request) -> JSONResponse:
     t0 = time.perf_counter()
@@ -79,6 +93,12 @@ async def decide(request: Request) -> JSONResponse:
         except ValidationError as ve:
             status, body = ve.status, {"error": ve.code}
             return JSONResponse(status_code=status, content=body)
+
+        # LLM fallback for rule texts the deterministic compiler is unsure about. Runs before the
+        # event waits for its turn, so it overlaps with out-of-order waiting. Bounded by LLM_BUDGET_S.
+        if event.get("type") in ("SESSION_START", "RULES_UPDATE") and llm.enabled():
+            rules_obj = event["config"].get("rules") if event["type"] == "SESSION_START" else event.get("rules")
+            await llm.prepare_ruleset(rules_obj)
 
         status, body = await manager.handle_event(event)
         return JSONResponse(status_code=status, content=body)
