@@ -260,3 +260,126 @@ async def test_concurrency_rush_hour_no_overspend():
             assert results[s].json()["decision"] == "DECLINE"
             assert results[s].json()["reason_codes"] == ["INSUFFICIENT_FUNDS"]
             assert results[s].json()["balance_after"] == 100
+
+
+def _ooo_event(session_id, seq, typ, **kw):
+    ts = f"2026-12-10T22:{30 + seq:02d}:00+06:00"
+    return {"session_id": session_id, "seq": seq, "type": typ, "ts": ts, "received_at": ts, **kw}
+
+
+_OOO_CUST = {
+    "id": "C-1", "segment": "SALARIED", "age_band": "26-35", "account_age_days": 100,
+    "last_active_days": 1, "avg_monthly_out": 100, "home_geo": "Dhaka",
+}
+
+
+async def _start_ooo_session(client, session_id, gap_ms=300):
+    cfg = {
+        "night_start": "2026-12-10T22:30:00+06:00", "night_end": "2026-12-11T04:00:00+06:00",
+        "hold_capacity_per_hour": 1, "gap_timeout_ms": gap_ms,
+        "accounts": [{"account_id": "A-1", "customer_id": "C-1", "balance": 1000}],
+        "rules": {"version": "R", "default": {"decision": "APPROVE", "reason": "NONE"}, "rules": []},
+    }
+    r = await client.post("/decide", json=_ooo_event(session_id, 1, "SESSION_START", config=cfg))
+    assert r.status_code == 200
+
+
+@pytest.mark.anyio
+async def test_ooo_lost_seq_does_not_drop_waiting_lower_seq():
+    """seq 3 lost; 5 arrives before 4. Both must be answered, 4 before 5; 3 becomes stale."""
+    sid = "S-OOO-LOST"
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        await _start_ooo_session(client, sid)
+        assert (await client.post("/decide", json=_ooo_event(sid, 2, "SIM_SWAP", customer=_OOO_CUST))).status_code == 200
+
+        async def send(seq, delay):
+            await asyncio.sleep(delay)
+            return await client.post("/decide", json=_ooo_event(sid, seq, "BILL_PAY", customer=_OOO_CUST,
+                                                                 account_id="A-1", amount=100 * seq,
+                                                                 biller_category="GAS"))
+
+        r5, r4 = await asyncio.gather(send(5, 0), send(4, 0.05))
+        assert r4.status_code == 200 and r5.status_code == 200
+        # 4 must be applied before 5: 1000 - 400 = 600, then 600 - 500 = 100
+        assert r4.json()["balance_after"] == 600
+        assert r5.json()["balance_after"] == 100
+
+        late = await client.post("/decide", json=_ooo_event(sid, 3, "SIM_SWAP", customer=_OOO_CUST))
+        assert late.status_code == 409 and late.json() == {"error": "STALE_SEQ"}
+
+
+@pytest.mark.anyio
+async def test_ooo_reordered_wave_without_loss():
+    sid = "S-OOO-WAVE"
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        await _start_ooo_session(client, sid, gap_ms=1500)
+
+        async def send(seq, delay):
+            await asyncio.sleep(delay)
+            return seq, await client.post("/decide", json=_ooo_event(sid, seq, "BILL_PAY", customer=_OOO_CUST,
+                                                                     account_id="A-1", amount=100,
+                                                                     biller_category="GAS"))
+
+        res = dict(await asyncio.gather(*(send(s, i * 0.03) for i, s in enumerate([5, 3, 4, 2]))))
+        assert [res[s].json()["balance_after"] for s in (2, 3, 4, 5)] == [900, 800, 700, 600]
+
+
+def test_unparseable_rule_never_fails_the_ruleset():
+    from app.compiler import compile_ruleset
+    rs = compile_ruleset({
+        "version": "R-X", "default": {"decision": "APPROVE", "reason": "NONE"},
+        "rules": [
+            {"id": "R-1", "priority": 1, "enabled": True, "text": "Something nobody can parse at all."},
+            {"id": "R-2", "priority": 2, "enabled": True,
+             "text": "If the customer's risk score is at least 80, decline it as mule activity, and keep checking the rest."},
+        ],
+    })
+    assert [r.id for r in rs.rules] == ["R-1", "R-2"]
+    assert rs.rules[1].when == {"fact": "__unknown__", "op": "gte", "value": 80}
+
+
+@pytest.mark.anyio
+async def test_traffic_log_endpoint(tmp_path, monkeypatch):
+    import app.main as main_mod
+    monkeypatch.setattr(main_mod, "LOG_PATH", str(tmp_path / "traffic.jsonl"))
+    monkeypatch.setattr(main_mod, "LOG_STDOUT", False)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        monkeypatch.setattr(main_mod, "LOG_TOKEN", "")
+        assert (await client.get("/logs")).status_code == 404  # disabled without a token
+        monkeypatch.setattr(main_mod, "LOG_TOKEN", "secret")
+        await client.post("/decide", content=b"{bad", headers={"content-type": "application/json"})
+        await _start_ooo_session(client, "S-LOG")
+        assert (await client.get("/logs?token=wrong")).status_code == 404
+        r = await client.get("/logs?token=secret&session_id=S-LOG")
+        assert r.status_code == 200
+        data = r.json()
+        assert data["total"] == 1 and data["entries"][0]["type"] == "SESSION_START"
+        assert data["entries"][0]["status"] == 200 and data["entries"][0]["response"]["decision"] == "ACK"
+        all_entries = (await client.get("/logs", headers={"x-log-token": "secret"})).json()
+        assert all_entries["total"] == 2 and all_entries["entries"][0]["raw"] == "{bad"
+        dl = await client.get("/logs/download?token=secret")
+        assert dl.status_code == 200 and len(dl.text.strip().splitlines()) == 2
+
+
+def _norm_cond(c):
+    if "all" in c or "any" in c:
+        k = "all" if "all" in c else "any"
+        kids = []
+        for x in c[k]:
+            n = _norm_cond(x)
+            kids += n[k] if k in n else [n]
+        if len(kids) == 1:
+            return kids[0]
+        return {k: sorted(kids, key=lambda z: json.dumps(z, sort_keys=True))}
+    if "not" in c:
+        return {"not": _norm_cond(c["not"])}
+    return {"fact": c["fact"], "op": c["op"], "value": None if c["op"] == "is_missing" else c.get("value")}
+
+
+@pytest.mark.parametrize("case", json.loads(Path("tests/data/rule_phrasings.json").read_text(encoding="utf-8")))
+def test_rule_phrasings(case):
+    """Spec-style rule texts (Rule Language §1.7) written independently of the compiler."""
+    r = compile_rule_text({"id": "X", "priority": 1, "enabled": True, "text": case["text"]})
+    e = case["expected"]
+    assert (r.decision, r.reason, r.freeze, r.stop) == (e["decision"], e["reason"], bool(e.get("freeze", False)), e["stop"])
+    assert _norm_cond(r.when) == _norm_cond(e["when"])
