@@ -404,7 +404,12 @@ def _parse_leaf(clause: str) -> dict[str, Any]:
     if m:
         return {"fact": fact, "op": "lt", "value": int(m.group(1))}
 
-    m = re.search(r"\b(?:is\s+equal\s+to|equals|is)\s+", low)
+    m = re.search(r"\b(?:is\s+equal\s+to|equals)\s+", low)
+    if m:
+        val, _ = _extract_value_after_op(clause, m.end())
+        return {"fact": fact, "op": "eq", "value": val}
+
+    m = re.search(r"\bis\s+", low)
     if m:
         val, _ = _extract_value_after_op(clause, m.end())
         return {"fact": fact, "op": "eq", "value": val}
