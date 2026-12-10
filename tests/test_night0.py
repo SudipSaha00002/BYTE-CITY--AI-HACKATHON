@@ -449,3 +449,79 @@ async def test_two_gaps_in_a_row():
         for lost in (2, 4):
             late = await client.post("/decide", json=_ooo_bill(sid, lost, 100))
             assert late.status_code == 409 and late.json() == {"error": "STALE_SEQ"}
+
+
+def _bill_event(session_id, seq, amount, received_at=None):
+    ev = _ooo_event(session_id, seq, "BILL_PAY", customer=_OOO_CUST, account_id="A-1",
+                    amount=amount, biller_category="GAS")
+    if received_at:
+        ev["received_at"] = received_at
+    return ev
+
+
+async def _start_with_rules(client, session_id, texts, balance=100000):
+    cfg = {
+        "night_start": "2026-12-10T22:30:00+06:00", "night_end": "2026-12-11T04:00:00+06:00",
+        "hold_capacity_per_hour": 10, "gap_timeout_ms": 300,
+        "accounts": [{"account_id": "A-1", "customer_id": "C-1", "balance": balance}],
+        "rules": {"version": "R", "default": {"decision": "APPROVE", "reason": "NONE"},
+                  "rules": [{"id": f"R-{i}", "priority": i, "enabled": True, "text": t} for i, t in enumerate(texts, 1)]},
+    }
+    r = await client.post("/decide", json=_ooo_event(session_id, 1, "SESSION_START", config=cfg))
+    assert r.status_code == 200 and r.json()["decision"] == "ACK"
+
+
+@pytest.mark.anyio
+async def test_reason_codes_only_from_rules_with_the_winning_decision():
+    texts = [
+        "If the amount is 100 Taka or more, then hold it for the analysts as mule activity, and keep checking the rest.",
+        "If the amount is 100 Taka or more, then decline it as an account takeover, and keep checking the rest.",
+        "If the amount is 100 Taka or more, then approve it as a social engineering scam, and keep checking the rest.",
+        "If the amount is 100 Taka or more, then decline it as card testing, and keep checking the rest.",
+        "If the amount is 100 Taka or more, then decline it with no fraud reason, and keep checking the rest.",
+        "If the amount is 100 Taka or more, then decline it as an account takeover, and keep checking the rest.",
+    ]
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        await _start_with_rules(client, "S-REASONS-1", texts)
+        body = (await client.post("/decide", json=_bill_event("S-REASONS-1", 2, 500))).json()
+        assert body["decision"] == "DECLINE"
+        assert body["matched_rules"] == ["R-1", "R-2", "R-3", "R-4", "R-5", "R-6"]  # every match, in order
+        assert body["reason_codes"] == ["ACCOUNT_TAKEOVER", "CARD_TESTING"]  # DECLINE rules only, deduplicated
+
+        # HOLD beats APPROVE: the APPROVE rule's reason is left out
+        await _start_with_rules(client, "S-REASONS-2", [texts[2], texts[0]])
+        body = (await client.post("/decide", json=_bill_event("S-REASONS-2", 2, 500))).json()
+        assert body["decision"] == "HOLD" and body["reason_codes"] == ["MULE_ACTIVITY"]
+
+        # Winning rules have only NONE: ["NONE"], even though a losing rule had a reason
+        await _start_with_rules(client, "S-REASONS-3", [texts[0], texts[4]])
+        body = (await client.post("/decide", json=_bill_event("S-REASONS-3", 2, 500))).json()
+        assert body["decision"] == "DECLINE" and body["reason_codes"] == ["NONE"]
+
+
+@pytest.mark.anyio
+async def test_duplicate_may_differ_only_in_received_at():
+    rule = "If the amount is 100 Taka or more, then hold it for the analysts as mule activity, and keep checking the rest."
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        await _start_with_rules(client, "S-DUP-1", [rule], balance=1000)
+        first = await client.post("/decide", json=_bill_event("S-DUP-1", 2, 500))
+        assert first.status_code == 200 and first.json()["decision"] == "HOLD"
+
+        # Same event, delivered again later: exactly the first answer, no second debit
+        again = await client.post("/decide", json=_bill_event("S-DUP-1", 2, 500, received_at="2026-12-10T22:32:09+06:00"))
+        assert again.status_code == 200 and again.json() == first.json()
+
+        # The ruleset changes; a duplicate still gets the original answer
+        upd = _ooo_event("S-DUP-1", 3, "RULES_UPDATE", rules={
+            "version": "R2", "default": {"decision": "APPROVE", "reason": "NONE"}, "rules": []})
+        assert (await client.post("/decide", json=upd)).status_code == 200
+        late = await client.post("/decide", json=_bill_event("S-DUP-1", 2, 500, received_at="2026-12-10T22:40:00+06:00"))
+        assert late.status_code == 200 and late.json() == first.json()
+
+        # Anything else different is not a duplicate
+        other = await client.post("/decide", json=_bill_event("S-DUP-1", 2, 501))
+        assert other.status_code == 409 and other.json() == {"error": "PAYLOAD_MISMATCH"}
+
+        # The ledger saw the event once: 1000 - 500 held = 500 left
+        nxt = await client.post("/decide", json=_bill_event("S-DUP-1", 4, 1))
+        assert nxt.json()["balance_after"] == 499

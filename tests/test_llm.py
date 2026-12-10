@@ -34,6 +34,7 @@ def fake_llm(monkeypatch):
     monkeypatch.setattr(llm, "_client", httpx.AsyncClient(transport=httpx.MockTransport(handler)))
     LLM_OVERRIDES.clear()
     llm._FAILED.clear()
+    llm._reset_pool()
     yield calls, state
     LLM_OVERRIDES.clear()
     llm._FAILED.clear()
@@ -110,3 +111,103 @@ def test_validation_maps_undefined_names_to_missing():
 
 def test_extract_json_from_fenced_reply():
     assert llm._extract_json('Here:\n```json\n{"a": {"b": "}"}}\n```') == {"a": {"b": "}"}}
+
+
+def _pool_client(monkeypatch, models, handler):
+    """Pool of the given model names, all served by handler(model, body) -> httpx.Response."""
+    async def h(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        return await handler(body["model"], body)
+    monkeypatch.setattr(llm, "API_KEY", "test-key")
+    monkeypatch.setattr(llm, "POOL", [llm._Backend(m) for m in models])
+    monkeypatch.setattr(llm, "_client", httpx.AsyncClient(transport=httpx.MockTransport(h)))
+    LLM_OVERRIDES.clear()
+    llm._FAILED.clear()
+
+
+def _ok():
+    return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(LLM_RULE)}}]})
+
+
+@pytest.mark.anyio
+async def test_rate_limited_model_hands_rule_to_next_model(monkeypatch):
+    seen = []
+
+    async def handler(model, body):
+        seen.append(model)
+        if model == "m1":
+            return httpx.Response(429, text='{"error":"Rate limit reached. Please try again in 16.5s."}')
+        return _ok()
+
+    _pool_client(monkeypatch, ["m1", "m2"], handler)
+    assert await llm._translate_once(UNCERTAIN) == LLM_RULE
+    assert seen == ["m1", "m2"]
+    assert llm.POOL[0].cool_until - time.monotonic() > 15  # m1 cools for the time the API asked
+    assert UNCERTAIN not in llm._FAILED
+    LLM_OVERRIDES.clear()
+
+
+@pytest.mark.anyio
+async def test_rule_blocked_only_by_rate_limits_is_retried_later(monkeypatch):
+    state = {"status": 429}
+
+    async def handler(model, body):
+        if state["status"] == 429:
+            return httpx.Response(429, headers={"retry-after": "30"}, text="slow down")
+        return _ok()
+
+    _pool_client(monkeypatch, ["m1", "m2"], handler)
+    monkeypatch.setattr(llm, "WAIT_S", 0.0)
+    assert await llm._translate_once(UNCERTAIN) is None
+    assert UNCERTAIN not in llm._FAILED  # not given up on
+    state["status"] = 200
+    llm._reset_pool()  # cooldown over
+    assert await llm._translate_once(UNCERTAIN) == LLM_RULE
+    LLM_OVERRIDES.clear()
+
+
+@pytest.mark.anyio
+async def test_bad_reply_is_retried_on_another_model_then_given_up(monkeypatch):
+    seen = []
+
+    async def handler(model, body):
+        seen.append(model)
+        content = "not json" if model != "m3" else json.dumps(LLM_RULE)
+        return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+    _pool_client(monkeypatch, ["m1", "m2", "m3"], handler)
+    assert await llm._translate_once(UNCERTAIN) == LLM_RULE
+    assert seen == ["m1", "m2", "m3"]
+    LLM_OVERRIDES.clear()
+
+    _pool_client(monkeypatch, ["m1", "m2"], handler)
+    assert await llm._translate_once(UNCERTAIN) is None
+    assert UNCERTAIN in llm._FAILED  # every model tried: final
+    llm._FAILED.clear()
+
+
+@pytest.mark.anyio
+async def test_at_most_two_requests_in_flight(monkeypatch):
+    live = {"now": 0, "max": 0}
+
+    async def handler(model, body):
+        live["now"] += 1
+        live["max"] = max(live["max"], live["now"])
+        await asyncio.sleep(0.05)
+        live["now"] -= 1
+        return _ok()
+
+    _pool_client(monkeypatch, ["m1", "m2", "m3", "m4"], handler)
+    texts = [f"{UNCERTAIN} #{i}" for i in range(6)]
+    await asyncio.gather(*(llm._translate_once(t) for t in texts))
+    assert live["max"] == 2
+    assert all(t in LLM_OVERRIDES for t in texts)
+    LLM_OVERRIDES.clear()
+
+
+def test_retry_after_parsing():
+    assert llm._retry_after(httpx.Response(429, headers={"retry-after": "7"})) == 7.0
+    assert llm._retry_after(httpx.Response(429, text="Please try again in 1m2.5s.")) == 62.5
+    assert llm._retry_after(httpx.Response(429, text="Please try again in 960ms.")) == 0.96
+    assert llm._retry_after(httpx.Response(429, text='[{"error": {"details": [{"retryDelay": "17s"}]}}]')) == 17.0
+    assert llm._retry_after(httpx.Response(429, text="busy")) == 20.0

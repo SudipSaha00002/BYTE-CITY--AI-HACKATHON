@@ -114,7 +114,7 @@ async def llm_status(request: Request) -> JSONResponse:
         return JSONResponse(status_code=404, content={"error": "NOT_FOUND"})
     from app.compiler import LLM_OVERRIDES
     return JSONResponse(content={
-        "enabled": llm.enabled(), "mode": llm.MODE, "model": llm.MODEL, "base_url": llm.BASE_URL,
+        "enabled": llm.enabled(), "mode": llm.MODE, "pool": llm.pool_status(), "concurrency": llm.CONCURRENCY,
         "budget_s": llm.BUDGET_S, "translated": len(LLM_OVERRIDES), "failed": len(llm._FAILED),
         "rules": [{"text": t, "rule": r} for t, r in LLM_OVERRIDES.items()],
     })

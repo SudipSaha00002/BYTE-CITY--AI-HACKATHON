@@ -24,10 +24,11 @@ Night Watch is a real-time HTTP rule engine and banking ledger service for **Byt
 │   ├── main.py          # FastAPI app exposing GET /health and POST /decide
 │   ├── models.py        # Strict request schema & 400 validation rules
 │   ├── compiler.py      # Deterministic English-to-AST rule compiler (§1.7 & §2)
-│   ├── engine.py        # Condition evaluator, 8 built-in facts, and 39 f.* features
+│   ├── engine.py        # Condition evaluator, 8 built-in facts, and 49 f.* features
 │   └── session.py       # Per-session isolation, OOO seq coordinator, idempotency, bank ledger
 ├── tests/
-│   └── test_night0.py   # Replay of Night_Watch_Night_0.json + OOO, concurrency, validation tests
+│   ├── test_night0.py   # Replay of Night_Watch_Night_0.json + OOO, concurrency, validation, reason codes, duplicates
+│   └── test_llm.py      # LLM fallback: model pool, rate limits, concurrency, validation
 ├── BYTECITY_AIHackathon_RUET_CSEFEST_2K27/
 │   └── problem_set/     # Problem Statement PDF, Rule Language PDF, Night_Watch_Night_0.json
 ├── Dockerfile           # Container image for Render / cloud hosting
@@ -55,8 +56,8 @@ Every incoming request is validated before acquiring a session turn. Any `400` e
 ### 3. Session Isolation, Out-of-Order Handling & Idempotency (`app/session.py`)
 - **Strict Isolation**: Each `session_id` has its own `SessionState` (balances, freezes, holds, confirmed fraud payees, history, ruleset, and `asyncio.Condition`).
 - **Idempotency & Payload Mismatch**:
-  - Every processed `seq` stores `(status, body, canonical_payload_json)`.
-  - Duplicate delivery with identical payload returns the **exact** first response (even if `RULES_UPDATE` happened later).
+  - Every processed `seq` stores `(status, body, canonical_payload_json)`. The stored payload leaves out `received_at`, which is only the network arrival time.
+  - A duplicate (same `session_id`, `seq` and payload; `received_at` may differ) returns the **exact** first response, even if `RULES_UPDATE` happened later, and changes no state.
   - Same `seq` with a different payload returns `409 PAYLOAD_MISMATCH`.
 - **Out-of-Order (OOO) Sequencing**:
   - Events must be processed in `seq = 1, 2, ..., N` order (`ts` is strictly increasing with `seq`).
@@ -75,7 +76,7 @@ Every incoming request is validated before acquiring a session turn. Any `400` e
   1. **Money-in check** (skipped for money-out).
   2. **Frozen account**: If `account_id` is frozen → `DECLINE`, `["ACCOUNT_FROZEN"]`, `matched_rules: []`, `actions: []`.
   3. **Insufficient funds**: If available balance `< amount` → `DECLINE`, `["INSUFFICIENT_FUNDS"]`, `matched_rules: []`, `actions: []`.
-  4. **Rule engine**: Evaluate enabled rules sorted by `(priority, id)`.
+  4. **Rule engine**: Evaluate enabled rules sorted by `(priority, id)`; a matching stop rule ends evaluation. When several rules match, `DECLINE` > `HOLD` > `APPROVE`. `matched_rules` lists every matched rule in evaluation order; `reason_codes` comes only from matched rules whose decision is the winning one, in evaluation order, without repeats, and leaves out `NONE` unless no winning rule has another reason (then `["NONE"]`). No match: the ruleset's default.
   5. **Hold capacity**: If decision is `HOLD` and `hold_capacity_per_hour` for that Dhaka hour (`UTC+06:00`) is full → becomes `APPROVE` with `reason_codes: ["HOLD_CAPACITY_EXCEEDED"]` (`matched_rules` preserved).
   6. **Freeze**: If final decision is `DECLINE` and any matched `DECLINE` rule has `"freeze": true` → `actions: [{"type":"FREEZE","account_id":...}]` and account is frozen for the rest of the night.
   7. **Apply & store**:
@@ -103,15 +104,33 @@ Translates spoken English rules (`Rule Language §1.7`) deterministically in sub
 
 Rules the deterministic compiler is unsure about (an unrecognised phrase, or leftover English where a value should be) are sent to an LLM through any OpenAI-compatible chat API. The reply is validated against the keyword table before use; anything invalid, slow or failing falls back to the deterministic result. Translations are cached by exact rule text and run before the event waits for its turn.
 
+Requests go to a **pool of models**, each with its own rate limit. A rule goes to the least recently used model that is not cooling down; a `429` cools that model for the time the API asks and the rule moves on to another model, so rate limits never count as failures. An unusable reply is retried on every other model before the rule is given up on. At most `LLM_CONCURRENCY` requests are in flight. Translations that finish after the budget are cached for the next time the same text is compiled.
+
 | Env var | Default | Meaning |
 |---|---|---|
 | `LLM_API_KEY` or `HF_TOKEN` | — | Enables the fallback. Without it no LLM is called. |
 | `LLM_BASE_URL` | `https://router.huggingface.co/v1` | OpenAI-compatible endpoint. |
-| `LLM_MODEL` | `Qwen/Qwen2.5-72B-Instruct` | Model name. |
-| `LLM_MODE` | `fallback` | `fallback` (uncertain rules only), `always`, or `off`. |
-| `LLM_BUDGET_S` | `5.0` | Max seconds spent translating one ruleset (request limit is 8 s). |
+| `LLM_MODELS` (or `LLM_MODEL`) | `Qwen/Qwen2.5-72B-Instruct` | Comma-separated model pool on that endpoint. |
+| `LLM2_API_KEY`, `LLM2_BASE_URL`, `LLM2_MODELS` | — | Another provider's models for the pool (also `LLM3_*` … `LLM9_*`). |
+| `LLM_MODE` | `fallback` | `fallback` (uncertain rules only), `always`, or `off`. Keep `fallback`: `always` lets models replace rules the compiler already got right. |
+| `LLM_BUDGET_S` | `5.0` | Max seconds a ruleset waits for translations (request limit is 8 s). |
+| `LLM_CONCURRENCY` | `2` | Max requests in flight at once. |
+| `LLM_MAX_TOKENS` | `500` | `max_tokens` for models without reasoning. |
+| `LLM_REASONING_EFFORT` | `medium` | Reasoning effort for `gpt-oss` and Gemini models. |
+| `LLM_REASONING_MAX_TOKENS` | `1500` | Their `max_tokens`, which includes the reasoning. |
 
-`GET /llm/status?token=<LOG_TOKEN>` shows the configuration and every cached translation. LLM calls are logged to stdout with the prefix `LLM `.
+Example pool (Groq free tier plus Gemini), as tested:
+
+```text
+LLM_API_KEY=<groq key>
+LLM_BASE_URL=https://api.groq.com/openai/v1
+LLM_MODELS=openai/gpt-oss-120b,qwen/qwen3.8-27b,openai/gpt-oss-20b
+LLM2_API_KEY=<gemini key>
+LLM2_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai
+LLM2_MODELS=gemini-3.5-flash-lite
+```
+
+`GET /llm/status?token=<LOG_TOKEN>` shows the configuration, each model in the pool (cooling down or dropped) and every cached translation. LLM calls are logged to stdout with the prefix `LLM `.
 Compare the two translators on the phrasing set: `HF_TOKEN=... python tools/compare_llm.py`.
 
 ## Traffic Log
