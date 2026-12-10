@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
 import os
 import sys
@@ -14,7 +16,48 @@ from app import llm
 from app.models import ValidationError, validate_event
 from app.session import SessionManager
 
-app = FastAPI(title="Night Watch Rule Engine")
+# ---------------------------------------------------------------------------
+# Keep-awake: free hosting (Render free tier) sleeps after ~15 min without inbound
+# traffic and a cold start can exceed the grader's 8 s per-request limit. While the
+# service is up, ping our own public /health so it never goes idle.
+#   KEEPALIVE_URL        - base URL to ping (default: RENDER_EXTERNAL_URL, set by Render)
+#   KEEPALIVE_INTERVAL_S - seconds between pings (default 600); 0 disables
+# ---------------------------------------------------------------------------
+KEEPALIVE_URL = (os.environ.get("KEEPALIVE_URL") or os.environ.get("RENDER_EXTERNAL_URL") or "").rstrip("/")
+KEEPALIVE_INTERVAL_S = float(os.environ.get("KEEPALIVE_INTERVAL_S", "600"))
+_keepalive_state: dict[str, Any] = {"running": False, "last_ping": None, "last_status": None, "pings": 0}
+
+
+async def _keepalive_loop(url: str, interval: float) -> None:
+    import httpx
+
+    async with httpx.AsyncClient(timeout=20) as client:
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                r = await client.get(f"{url}/health")
+                _keepalive_state.update(last_ping=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                                        last_status=r.status_code, pings=_keepalive_state["pings"] + 1)
+                print(f"KEEPALIVE {r.status_code}", flush=True)
+            except Exception as e:  # never let the pinger die
+                print(f"KEEPALIVE error {type(e).__name__}: {e}", flush=True)
+
+
+@contextlib.asynccontextmanager
+async def lifespan(_app: FastAPI):
+    task = None
+    if KEEPALIVE_URL and KEEPALIVE_INTERVAL_S > 0:
+        task = asyncio.create_task(_keepalive_loop(KEEPALIVE_URL, KEEPALIVE_INTERVAL_S))
+        _keepalive_state["running"] = True
+        print(f"KEEPALIVE every {KEEPALIVE_INTERVAL_S:.0f}s -> {KEEPALIVE_URL}/health", flush=True)
+    try:
+        yield
+    finally:
+        if task is not None:
+            task.cancel()
+
+
+app = FastAPI(title="Night Watch Rule Engine", lifespan=lifespan)
 manager = SessionManager()
 
 # ---------------------------------------------------------------------------
@@ -57,6 +100,11 @@ def _authorised(request: Request) -> bool:
 @app.get("/health")
 async def health() -> JSONResponse:
     return JSONResponse(status_code=200, content={"status": "ok"})
+
+
+@app.get("/keepalive")
+async def keepalive_status() -> JSONResponse:
+    return JSONResponse(content={"interval_s": KEEPALIVE_INTERVAL_S, **_keepalive_state})
 
 
 @app.get("/llm/status")

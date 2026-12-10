@@ -1,3 +1,4 @@
+import time
 import asyncio
 import json
 from pathlib import Path
@@ -383,3 +384,68 @@ def test_rule_phrasings(case):
     e = case["expected"]
     assert (r.decision, r.reason, r.freeze, r.stop) == (e["decision"], e["reason"], bool(e.get("freeze", False)), e["stop"])
     assert _norm_cond(r.when) == _norm_cond(e["when"])
+
+
+def _ooo_bill(sid, seq, amount, account_id="A-1"):
+    return _ooo_event(sid, seq, "BILL_PAY", customer=_OOO_CUST, account_id=account_id,
+                      amount=amount, biller_category="GAS")
+
+
+@pytest.mark.anyio
+async def test_duplicate_arrives_while_original_is_still_waiting():
+    """seq 3 sent twice while seq 2 is late: both copies get the same answer, money moves once."""
+    sid = "S-DUP-WAIT"
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        await _start_ooo_session(client, sid, gap_ms=1500)
+
+        async def send(seq, amount, delay):
+            await asyncio.sleep(delay)
+            return await client.post("/decide", json=_ooo_bill(sid, seq, amount))
+
+        a, b, two = await asyncio.gather(send(3, 300, 0), send(3, 300, 0.03), send(2, 100, 0.08))
+        assert two.status_code == 200 and two.json()["balance_after"] == 900
+        assert a.status_code == b.status_code == 200
+        assert a.json() == b.json() and a.json()["balance_after"] == 600
+
+
+@pytest.mark.anyio
+async def test_waiting_lower_seq_that_is_invalid_does_not_block_higher():
+    """seq 2 lost; 4 (valid) then 3 (unknown account) arrive. 3 gets 400 and does not take its turn;
+    4 is still answered, well inside the 8 s limit."""
+    sid = "S-INVALID-WAIT"
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        await _start_ooo_session(client, sid, gap_ms=300)
+
+        async def send(ev, delay):
+            await asyncio.sleep(delay)
+            t0 = time.perf_counter()
+            r = await client.post("/decide", json=ev)
+            return r, time.perf_counter() - t0
+
+        (r4, dt4), (r3, _) = await asyncio.gather(
+            send(_ooo_bill(sid, 4, 100), 0), send(_ooo_bill(sid, 3, 100, account_id="A-NOPE"), 0.05))
+        assert r3.status_code == 400 and r3.json() == {"error": "UNKNOWN_ACCOUNT"}
+        assert r4.status_code == 200 and r4.json()["balance_after"] == 900
+        assert dt4 < 2.0
+
+
+@pytest.mark.anyio
+async def test_two_gaps_in_a_row():
+    """seq 2 and 4 lost; 5 then 3 arrive. 3 runs after 2 is given up, then 5 after 4 is given up."""
+    sid = "S-TWO-GAPS"
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        await _start_ooo_session(client, sid, gap_ms=300)
+
+        async def send(seq, delay):
+            await asyncio.sleep(delay)
+            t0 = time.perf_counter()
+            r = await client.post("/decide", json=_ooo_bill(sid, seq, 100 * seq))
+            return r, time.perf_counter() - t0
+
+        (r5, dt5), (r3, _) = await asyncio.gather(send(5, 0), send(3, 0.05))
+        assert r3.status_code == 200 and r3.json()["balance_after"] == 700   # 1000 - 300
+        assert r5.status_code == 200 and r5.json()["balance_after"] == 200   # 700 - 500
+        assert dt5 < 1.5
+        for lost in (2, 4):
+            late = await client.post("/decide", json=_ooo_bill(sid, lost, 100))
+            assert late.status_code == 409 and late.json() == {"error": "STALE_SEQ"}
