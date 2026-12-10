@@ -46,6 +46,8 @@ class SessionState:
         self.default_reason: str = "NONE"
         self.responses: dict[int, tuple[int, dict[str, Any], str]] = {}
         self.given_up_seqs: set[int] = set()
+        # seq -> number of requests currently waiting for that seq's turn
+        self.pending: dict[int, int] = {}
 
 
 class SessionManager:
@@ -82,21 +84,36 @@ class SessionManager:
             if seq > session.next_seq:
                 timeout_sec = session.gap_timeout_ms / 1000.0
                 deadline = time.monotonic() + timeout_sec
-                while session.next_seq < seq and seq not in session.responses and seq not in session.given_up_seqs:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        # Give up on missing seqs [session.next_seq, seq)
-                        for missing_s in range(session.next_seq, seq):
-                            if missing_s not in session.responses:
-                                session.given_up_seqs.add(missing_s)
-                        session.next_seq = seq
-                        session.cond.notify_all()
-                        break
-                    try:
-                        await asyncio.wait_for(session.cond.wait(), timeout=remaining)
-                    except asyncio.TimeoutError:
-                        # Loop will re-check remaining <= 0 and advance if still behind
-                        continue
+                session.pending[seq] = session.pending.get(seq, 0) + 1
+                try:
+                    while session.next_seq < seq and seq not in session.responses and seq not in session.given_up_seqs:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            # Give up only on seqs that never arrived. A lower seq that is
+                            # itself waiting here is not lost: let it take its turn first.
+                            advanced = False
+                            while session.next_seq < seq and session.pending.get(session.next_seq, 0) == 0:
+                                session.given_up_seqs.add(session.next_seq)
+                                session.next_seq += 1
+                                advanced = True
+                            if advanced:
+                                session.cond.notify_all()
+                            if session.next_seq >= seq:
+                                break
+                            # Blocked by a lower seq that is waiting/processing: wait for it.
+                            await session.cond.wait()
+                            continue
+                        try:
+                            await asyncio.wait_for(session.cond.wait(), timeout=remaining)
+                        except asyncio.TimeoutError:
+                            continue
+                finally:
+                    left = session.pending.get(seq, 0) - 1
+                    if left <= 0:
+                        session.pending.pop(seq, None)
+                    else:
+                        session.pending[seq] = left
+                    session.cond.notify_all()
 
                 # Re-check after waiting
                 if seq in session.responses:
