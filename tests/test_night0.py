@@ -1,0 +1,262 @@
+import asyncio
+import json
+from pathlib import Path
+import pytest
+from httpx import ASGITransport, AsyncClient
+
+from app.main import app, manager
+from app.compiler import compile_rule_text
+
+
+NIGHT_0_PATH = Path("BYTECITY_AIHackathon_RUET_CSEFEST_2K27/problem_set/Night_Watch_Night_0.json")
+
+
+@pytest.mark.anyio
+async def test_health():
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        r = await client.get("/health")
+        assert r.status_code == 200
+        assert r.json() == {"status": "ok"}
+
+
+@pytest.mark.anyio
+async def test_night_0_replay_with_ooo():
+    data = json.loads(NIGHT_0_PATH.read_text(encoding="utf-8"))
+    deliveries = data["deliveries"]
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        i = 0
+        while i < len(deliveries):
+            d = deliveries[i]
+            if d.get("wave") == "ooo":
+                # Collect contiguous OOO block
+                block_id = d.get("block")
+                block = []
+                while i < len(deliveries) and deliveries[i].get("wave") == "ooo" and deliveries[i].get("block") == block_id:
+                    block.append(deliveries[i])
+                    i += 1
+                # Send concurrently with slight stagger (< 100ms)
+                async def send_one(item, delay):
+                    await asyncio.sleep(delay)
+                    return await client.post("/decide", json=item["event"])
+
+                resps = await asyncio.gather(*(send_one(item, idx * 0.03) for idx, item in enumerate(block)))
+                for item, resp in zip(block, resps):
+                    assert resp.status_code == item["status"]
+                    assert resp.json() == item["body"]
+            else:
+                resp = await client.post("/decide", json=d["event"])
+                assert resp.status_code == d["status"]
+                body = resp.json()
+                expected = d["body"]
+                for k in ("decision", "reason_codes", "matched_rules", "actions"):
+                    assert body[k] == expected[k], f"Mismatch on {k} at seq {d['event']['seq']}"
+                if "balance_after" in expected:
+                    assert body["balance_after"] == expected["balance_after"]
+                if "facts" in expected:
+                    assert body["facts"] == expected["facts"]
+                i += 1
+
+
+@pytest.mark.anyio
+async def test_validation_and_idempotency_and_stale():
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        # Malformed JSON
+        r = await client.post("/decide", content=b"{bad", headers={"content-type": "application/json"})
+        assert r.status_code == 400
+        assert r.json() == {"error": "MALFORMED_JSON"}
+
+        # Unknown session
+        r = await client.post("/decide", json={
+            "session_id": "S-NOPE",
+            "seq": 2,
+            "type": "SESSION_END",
+            "ts": "2026-12-10T22:30:00+06:00",
+            "received_at": "2026-12-10T22:30:00+06:00",
+        })
+        assert r.status_code == 400
+        assert r.json() == {"error": "UNKNOWN_SESSION"}
+
+        # Start a short-timeout session
+        start_ev = {
+            "session_id": "S-TEST-1",
+            "seq": 1,
+            "type": "SESSION_START",
+            "ts": "2026-12-10T22:30:00+06:00",
+            "received_at": "2026-12-10T22:30:00+06:00",
+            "config": {
+                "night_start": "2026-12-10T22:30:00+06:00",
+                "night_end": "2026-12-11T04:00:00+06:00",
+                "hold_capacity_per_hour": 1,
+                "gap_timeout_ms": 150,
+                "accounts": [
+                    {"account_id": "A-1", "customer_id": "C-1", "balance": 1000},
+                    {"account_id": "A-2", "customer_id": "C-2", "balance": 500},
+                ],
+                "rules": {
+                    "version": "R-1",
+                    "default": {"decision": "APPROVE", "reason": "NONE"},
+                    "rules": [
+                        {
+                            "id": "R-1",
+                            "priority": 10,
+                            "enabled": True,
+                            "text": "If the amount is 600 Taka or more, then hold it for the analysts as mule activity, and don't check any further rules."
+                        }
+                    ],
+                },
+            },
+        }
+        r = await client.post("/decide", json=start_ev)
+        assert r.status_code == 200
+
+        # Idempotent replay of seq 1
+        r2 = await client.post("/decide", json=start_ev)
+        assert r2.status_code == 200
+        assert r2.json() == r.json()
+
+        # Payload mismatch on seq 1
+        bad_start = dict(start_ev)
+        bad_start["ts"] = "2026-12-10T22:30:01+06:00"
+        r3 = await client.post("/decide", json=bad_start)
+        assert r3.status_code == 409
+        assert r3.json() == {"error": "PAYLOAD_MISMATCH"}
+
+        # Send seq 3 without seq 2 -> waits 150ms, gives up on seq 2, processes seq 3
+        ev3 = {
+            "session_id": "S-TEST-1",
+            "seq": 3,
+            "type": "TRANSFER",
+            "ts": "2026-12-10T22:32:00+06:00",
+            "received_at": "2026-12-10T22:32:00+06:00",
+            "customer": {
+                "id": "C-1", "segment": "GENERAL", "age_band": "26-35",
+                "account_age_days": 100, "last_active_days": 1,
+                "avg_monthly_out": 1000, "home_geo": "Dhaka",
+            },
+            "account_id": "A-1",
+            "amount": 700,
+            "rail": "INTERNAL",
+            "device_id": "D-1",
+            "geo": "Dhaka",
+            "counterparty": {"account_id": "A-2", "bank": "Byte City", "name": "B", "first_seen": None},
+        }
+        r_seq3 = await client.post("/decide", json=ev3)
+        assert r_seq3.status_code == 200
+        assert r_seq3.json()["decision"] == "HOLD"
+        assert r_seq3.json()["balance_after"] == 300
+
+        # Late seq 2 -> STALE_SEQ
+        r_seq2 = await client.post("/decide", json={
+            "session_id": "S-TEST-1",
+            "seq": 2,
+            "type": "SIM_SWAP",
+            "ts": "2026-12-10T22:31:00+06:00",
+            "received_at": "2026-12-10T22:31:00+06:00",
+            "customer": ev3["customer"],
+        })
+        assert r_seq2.status_code == 409
+        assert r_seq2.json() == {"error": "STALE_SEQ"}
+
+        # seq 4: ANALYST_VERDICT LEGIT on seq 3 -> credits A-2
+        r_seq4 = await client.post("/decide", json={
+            "session_id": "S-TEST-1",
+            "seq": 4,
+            "type": "ANALYST_VERDICT",
+            "ts": "2026-12-10T22:33:00+06:00",
+            "received_at": "2026-12-10T22:33:00+06:00",
+            "ref_seq": 3,
+            "verdict": "LEGIT",
+        })
+        assert r_seq4.status_code == 200
+
+        # seq 5: A-2 sends 1200 (500 + 700 = 1200 available), hits hold_capacity_per_hour=1 -> APPROVE with HOLD_CAPACITY_EXCEEDED
+        ev5 = {
+            "session_id": "S-TEST-1",
+            "seq": 5,
+            "type": "BILL_PAY",
+            "ts": "2026-12-10T22:34:00+06:00",
+            "received_at": "2026-12-10T22:34:00+06:00",
+            "customer": {
+                "id": "C-2", "segment": "GENERAL", "age_band": "26-35",
+                "account_age_days": 100, "last_active_days": 1,
+                "avg_monthly_out": 1000, "home_geo": "Dhaka",
+            },
+            "account_id": "A-2",
+            "amount": 1200,
+            "biller_category": "ELECTRICITY",
+        }
+        r_seq5 = await client.post("/decide", json=ev5)
+        assert r_seq5.status_code == 200
+        assert r_seq5.json()["decision"] == "APPROVE"
+        assert r_seq5.json()["reason_codes"] == ["HOLD_CAPACITY_EXCEEDED"]
+        assert r_seq5.json()["balance_after"] == 0
+
+
+def test_compiler_variations():
+    r1 = compile_rule_text({
+        "id": "R-C1", "priority": 10, "enabled": True,
+        "text": 'If it is not the case that the merchant\'s country is none of these: "BD", and the memo contains any of these, ignoring case: "gift", "urgent", then hold it for the analysts as a social engineering scam, and keep checking the rest.'
+    })
+    assert r1.decision == "HOLD"
+    assert r1.reason == "SOCIAL_ENGINEERING_SCAM"
+    assert r1.stop is False
+    assert r1.when == {
+        "all": [
+            {"not": {"fact": "event.merchant.country", "op": "not_in", "value": ["BD"]}},
+            {"fact": "event.memo", "op": "contains_any", "value": ["gift", "urgent"]},
+        ]
+    }
+
+
+@pytest.mark.anyio
+async def test_concurrency_rush_hour_no_overspend():
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        r = await client.post("/decide", json={
+            "session_id": "S-RUSH",
+            "seq": 1,
+            "type": "SESSION_START",
+            "ts": "2026-12-10T22:00:00+06:00",
+            "received_at": "2026-12-10T22:00:00+06:00",
+            "config": {
+                "night_start": "2026-12-10T22:00:00+06:00",
+                "night_end": "2026-12-11T04:00:00+06:00",
+                "hold_capacity_per_hour": 5,
+                "gap_timeout_ms": 1500,
+                "accounts": [{"account_id": "A-RUSH", "customer_id": "C-RUSH", "balance": 1000}],
+                "rules": {
+                    "version": "R-1",
+                    "default": {"decision": "APPROVE", "reason": "NONE"},
+                    "rules": [],
+                },
+            },
+        })
+        assert r.status_code == 200
+
+        cust = {
+            "id": "C-RUSH", "segment": "GENERAL", "age_band": "26-35",
+            "account_age_days": 100, "last_active_days": 1,
+            "avg_monthly_out": 1000, "home_geo": "Dhaka",
+        }
+        # Send seq 2..11 (10 requests of 300 Taka each = 3000 Taka) in reverse/concurrent order
+        async def send_seq(s):
+            return s, await client.post("/decide", json={
+                "session_id": "S-RUSH",
+                "seq": s,
+                "type": "BILL_PAY",
+                "ts": f"2026-12-10T22:00:{s:02d}+06:00",
+                "received_at": f"2026-12-10T22:00:{s:02d}+06:00",
+                "customer": cust,
+                "account_id": "A-RUSH",
+                "amount": 300,
+                "biller_category": "ELECTRICITY",
+            })
+
+        results = dict(await asyncio.gather(*(send_seq(s) for s in reversed(range(2, 12)))))
+        # seq 2,3,4 should APPROVE (balance 700, 400, 100), seq 5..11 should DECLINE INSUFFICIENT_FUNDS (balance 100)
+        for s in (2, 3, 4):
+            assert results[s].json()["decision"] == "APPROVE"
+        for s in range(5, 12):
+            assert results[s].json()["decision"] == "DECLINE"
+            assert results[s].json()["reason_codes"] == ["INSUFFICIENT_FUNDS"]
+            assert results[s].json()["balance_after"] == 100

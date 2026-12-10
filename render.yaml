@@ -1,0 +1,7 @@
+services:
+  - type: web
+    name: night-watch-rule-engine
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    autoDeploy: true
