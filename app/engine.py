@@ -84,6 +84,9 @@ class CompiledRule:
     freeze: bool
     stop: bool
     referenced_facts: set[str] = field(default_factory=set)
+    # True when the deterministic compiler could not understand part of the text.
+    uncertain: bool = False
+    source: str = "regex"
 
 
 @dataclass

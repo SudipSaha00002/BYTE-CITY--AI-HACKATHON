@@ -949,7 +949,39 @@ def _num_of(m: re.Match[str]) -> Optional[int]:
 # Entry points
 # ---------------------------------------------------------------------------
 
-def compile_rule_text(rule_obj: dict[str, Any]) -> CompiledRule:
+# Rule texts translated by the LLM fallback (app/llm.py), keyed by exact text.
+# Values: {"when", "decision", "reason", "freeze", "stop"} already validated.
+LLM_OVERRIDES: dict[str, dict[str, Any]] = {}
+
+
+def _uncertain(when: dict[str, Any], text: str, outcome_failed: bool) -> bool:
+    """Did the deterministic compiler leave something it did not understand?"""
+    if outcome_failed:
+        return True
+    quoted = set(_QUOTE_RE.findall(text))
+
+    def walk(c: Any) -> bool:
+        if not isinstance(c, dict):
+            return True
+        for k in ("all", "any"):
+            if k in c:
+                return any(walk(x) for x in c[k])
+        if "not" in c:
+            return walk(c["not"])
+        if c.get("fact") == "__unknown__":
+            return True
+        v = c.get("value")
+        vals = v if isinstance(v, list) else [v]
+        for x in vals:
+            # Leftover English instead of a value: not quoted in the text and not an enum.
+            if isinstance(x, str) and x not in quoted and x not in _RAW_ENUMS and not re.fullmatch(r"[A-Z0-9_+\-]+|\d+-\d+|60\+", x):
+                return True
+        return False
+
+    return walk(when)
+
+
+def compile_rule_text_regex(rule_obj: dict[str, Any]) -> CompiledRule:
     text = rule_obj["text"]
     try:
         cond_text, decision, reason, freeze, stop = _extract_outcome(text)
@@ -958,7 +990,7 @@ def compile_rule_text(rule_obj: dict[str, Any]) -> CompiledRule:
         return CompiledRule(
             id=rule_obj["id"], priority=rule_obj["priority"], enabled=rule_obj["enabled"],
             when={"any": []}, decision="APPROVE", reason="NONE", freeze=False, stop=False,
-            referenced_facts=set(),
+            referenced_facts=set(), uncertain=True,
         )
     try:
         when = _parse_condition(_protect(cond_text))
@@ -976,7 +1008,21 @@ def compile_rule_text(rule_obj: dict[str, Any]) -> CompiledRule:
         freeze=freeze,
         stop=stop,
         referenced_facts=refs,
+        uncertain=_uncertain(when, text, False),
     )
+
+
+def compile_rule_text(rule_obj: dict[str, Any]) -> CompiledRule:
+    ov = LLM_OVERRIDES.get(rule_obj.get("text", ""))
+    if ov is not None:
+        refs: set[str] = set()
+        collect_referenced_facts(ov["when"], refs)
+        return CompiledRule(
+            id=rule_obj["id"], priority=rule_obj["priority"], enabled=rule_obj["enabled"],
+            when=ov["when"], decision=ov["decision"], reason=ov["reason"], freeze=ov["freeze"],
+            stop=ov["stop"], referenced_facts=refs, uncertain=False, source="llm",
+        )
+    return compile_rule_text_regex(rule_obj)
 
 
 def compile_ruleset(rules_obj: dict[str, Any]) -> CompiledRuleset:
@@ -988,7 +1034,7 @@ def compile_ruleset(rules_obj: dict[str, Any]) -> CompiledRuleset:
             compiled.append(CompiledRule(
                 id=r.get("id", ""), priority=r.get("priority", 0), enabled=bool(r.get("enabled", False)),
                 when={"any": []}, decision="APPROVE", reason="NONE", freeze=False, stop=False,
-                referenced_facts=set(),
+                referenced_facts=set(), uncertain=True,
             ))
     compiled.sort(key=lambda r: (r.priority, r.id))
     return CompiledRuleset(
