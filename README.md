@@ -99,6 +99,16 @@ Translates spoken English rules (`Rule Language §1.7`) deterministically in sub
 
 ---
 
+## Traffic Log
+
+Every `POST /decide` call is logged as one JSON line: arrival time, latency (`ms`), `session_id`, `seq`, `type`, the full request, the HTTP status and the response body (unparseable bodies are kept as `raw`).
+
+- **stdout**: lines prefixed `TRAFFIC ` — visible in the Render dashboard log stream.
+- **file**: `TRAFFIC_LOG_PATH` (default `/tmp/nightwatch_traffic.jsonl`). It lives on the instance disk and is reset on redeploy/restart.
+- **Endpoints** (disabled unless the `LOG_TOKEN` env var is set; pass `?token=<LOG_TOKEN>` or header `X-Log-Token`):
+  - `GET /logs?token=…&session_id=S-014&limit=500&offset=0` — entries (newest last) plus a per-session count.
+  - `GET /logs/download?token=…` — the whole log as JSON lines.
+
 ## Running Locally & Testing
 
 ```bash

@@ -336,3 +336,26 @@ def test_unparseable_rule_never_fails_the_ruleset():
     })
     assert [r.id for r in rs.rules] == ["R-1", "R-2"]
     assert rs.rules[1].when == {"fact": "__unknown__", "op": "gte", "value": 80}
+
+
+@pytest.mark.anyio
+async def test_traffic_log_endpoint(tmp_path, monkeypatch):
+    import app.main as main_mod
+    monkeypatch.setattr(main_mod, "LOG_PATH", str(tmp_path / "traffic.jsonl"))
+    monkeypatch.setattr(main_mod, "LOG_STDOUT", False)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        monkeypatch.setattr(main_mod, "LOG_TOKEN", "")
+        assert (await client.get("/logs")).status_code == 404  # disabled without a token
+        monkeypatch.setattr(main_mod, "LOG_TOKEN", "secret")
+        await client.post("/decide", content=b"{bad", headers={"content-type": "application/json"})
+        await _start_ooo_session(client, "S-LOG")
+        assert (await client.get("/logs?token=wrong")).status_code == 404
+        r = await client.get("/logs?token=secret&session_id=S-LOG")
+        assert r.status_code == 200
+        data = r.json()
+        assert data["total"] == 1 and data["entries"][0]["type"] == "SESSION_START"
+        assert data["entries"][0]["status"] == 200 and data["entries"][0]["response"]["decision"] == "ACK"
+        all_entries = (await client.get("/logs", headers={"x-log-token": "secret"})).json()
+        assert all_entries["total"] == 2 and all_entries["entries"][0]["raw"] == "{bad"
+        dl = await client.get("/logs/download?token=secret")
+        assert dl.status_code == 200 and len(dl.text.strip().splitlines()) == 2
