@@ -59,7 +59,7 @@ class SessionManager:
         session_id = event["session_id"]
         seq = event["seq"]
         etype = event["type"]
-        payload_key = canonical_json(event)
+        payload_key = canonical_json({k: v for k, v in event.items() if k != "received_at"})
 
         async with self._lock:
             if session_id not in self._sessions:
@@ -242,7 +242,7 @@ class SessionManager:
 
             # Precompute all live facts referenced by enabled rules
             matched_rules: list[str] = []
-            matched_reasons: list[str] = []
+            matched_outcomes: list[tuple[str, str]] = []
             matched_decisions: list[str] = []
             freeze_requested = False
 
@@ -256,8 +256,7 @@ class SessionManager:
                     if eval_condition(rule.when, lookup_fact):
                         matched_rules.append(rule.id)
                         matched_decisions.append(rule.decision)
-                        if rule.reason != "NONE" and rule.reason not in matched_reasons:
-                            matched_reasons.append(rule.reason)
+                        matched_outcomes.append((rule.decision, rule.reason))
                         if rule.decision == "DECLINE" and rule.freeze:
                             freeze_requested = True
                         if rule.stop:
@@ -273,7 +272,11 @@ class SessionManager:
                     decision = "HOLD"
                 else:
                     decision = "APPROVE"
-                reason_codes = matched_reasons if matched_reasons else ["NONE"]
+                winning_reasons: list[str] = []
+                for r_dec, r_reason in matched_outcomes:
+                    if r_dec == decision and r_reason != "NONE" and r_reason not in winning_reasons:
+                        winning_reasons.append(r_reason)
+                reason_codes = winning_reasons if winning_reasons else ["NONE"]
 
             # Step 5: Hold capacity
             if decision == "HOLD":
