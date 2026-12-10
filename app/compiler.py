@@ -300,63 +300,38 @@ def _is_condition_like(piece: str) -> bool:
     return has_implied or _has_op(_unprotect(p))
 
 
-    # Check operators in §1.7 order
-    if re.search(r"\bis\s+missing\s+or\s+null\b|\bis\s+missing\b", low):
-        return {"fact": fact, "op": "is_missing", "value": None}
-
-    m = re.search(r"\bcontains\s+any\s+of\s+these,\s*ignoring\s+case\s*:\s*", low)
-    if m:
-        vals = _parse_list_values(clause[m.end():])
-        return {"fact": fact, "op": "contains_any", "value": [str(v) for v in vals]}
-
-    m = re.search(r"\bis\s+one\s+of(?:\s+these)?\s*:?\s*", low)
-    if m:
-        return {"fact": fact, "op": "in", "value": _parse_list_values(clause[m.end():])}
-
-    m = re.search(r"\bis\s+none\s+of(?:\s+these)?\s*:?\s*", low)
-    if m:
-        return {"fact": fact, "op": "not_in", "value": _parse_list_values(clause[m.end():])}
-
-    m = re.search(r"\b(?:is\s+not\s+equal\s+to|is\s+something\s+other\s+than)\s+", low)
-    if m:
-        val, _ = _extract_value_after_op(clause, m.end())
-        return {"fact": fact, "op": "neq", "value": val}
-
-    m = re.search(r"\b(?:is\s+)?(?:at\s+least|made\s+at\s+least)\s+(-?\d+)\b", low)
-    if m:
-        return {"fact": fact, "op": "gte", "value": int(m.group(1))}
-
-    m = re.search(r"\b(-?\d+)\s+(?:Taka\s+|minutes?\s+)?or\s+more\b", low, re.I)
-    if m:
-        return {"fact": fact, "op": "gte", "value": int(m.group(1))}
-
-    m = re.search(r"\b(?:no\s+more\s+than|at\s+most)\s+(-?\d+)\b", low)
-    if m:
-        return {"fact": fact, "op": "lte", "value": int(m.group(1))}
-
-    m = re.search(r"\b(-?\d+)\s+(?:Taka\s+|minutes?\s+)?or\s+less\b", low, re.I)
-    if m:
-        return {"fact": fact, "op": "lte", "value": int(m.group(1))}
-
-    m = re.search(r"\b(?:more\s+than|greater\s+than)\s+(-?\d+)\b", low)
-    if m:
-        return {"fact": fact, "op": "gt", "value": int(m.group(1))}
-
-    m = re.search(r"\bless\s+than\s+(-?\d+)\b", low)
-    if m:
-        return {"fact": fact, "op": "lt", "value": int(m.group(1))}
-
-    m = re.search(r"\b(?:is\s+equal\s+to|equals)\s+", low)
-    if m:
-        val, _ = _extract_value_after_op(clause, m.end())
-        return {"fact": fact, "op": "eq", "value": val}
-
-    m = re.search(r"\bis\s+", low)
-    if m:
-        val, _ = _extract_value_after_op(clause, m.end())
-        return {"fact": fact, "op": "eq", "value": val}
-
-    raise CompilationError(f"Cannot parse leaf clause: {clause!r}")
+def _split_list(body: str, conj: str) -> list[str]:
+    """Split a spoken list on top-level commas/semicolons; glue back pieces that are not conditions."""
+    raw = _split_top_level(body, r"(?:,|;)\s+(?:" + conj + r"\s+)?(?![\"\u201c]|ignoring\b|regardless\b|-?\d)")
+    pieces: list[str] = []
+    cur: Optional[str] = None
+    for r in raw:
+        if cur is None:
+            cur = r
+            continue
+        r_body = _unprotect(re.sub(r"^(?:and|or)\s+", "", r.strip(), flags=re.I))
+        modifier = bool(re.match(r"^(?:skipping|ignoring|excluding|including|not\b|without|with\b|counting|leaving|this\s+one|successful|regardless|plus|except)", r_body, re.I))
+        subject_start = bool(re.match(r"^(?:the|this|that|their|its|it'?s|it|they|a|an|both|either|all|any|at\s+least|none|no|every|whoever|someone|there|whether|what|how|where|who)\b", r_body, re.I))
+        starts_new = not modifier and (_is_condition_like(r) or (subject_start and _recognise(r_body, True)[0] is not None))
+        list_value = bool(re.search(r"\b(?:one|none)\s+of(?:\s+these)?\s*:?\s*[^,]*$", _unprotect(cur), re.I)) and not _has_op(_unprotect(r))
+        other = "or" if conj == "and" else "and"
+        continues_group = bool(re.match(r"^" + other + r"\b", r.strip(), re.I))
+        if _is_condition_like(cur) and starts_new and not list_value and not continues_group:
+            pieces.append(cur)
+            cur = r
+        else:
+            cur = cur + ", " + r
+    if cur is not None:
+        pieces.append(cur)
+    if len(pieces) == 1:
+        sep = _AND_SEP if conj == "and" else _OR_SEP
+        pieces = _split_top_level(body, sep)
+    out = []
+    for p in pieces:
+        p = re.sub(r"^" + conj + r"\s+", "", p.strip(" ,;"), flags=re.I)
+        if p:
+            out.append(p)
+    return out
 
 
 def _parse_condition(text: str) -> dict[str, Any]:

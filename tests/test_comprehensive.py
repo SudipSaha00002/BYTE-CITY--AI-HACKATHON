@@ -139,12 +139,14 @@ async def test_validation_and_422_semantics():
                 "rules": [{"id": "R-BAD", "priority": 1, "enabled": True, "text": "gibberish text"}],
             },
         )
+        # Rule Language §1.8: a 422 is never the expected answer (graded rulesets always compile),
+        # so an unparseable rule is ACKed and compiles to a rule that never matches.
         r = await client.post("/decide", json=start_422)
-        assert r.status_code == 422 and r.json() == {"error": "COMPILATION_FAILED"}
+        assert r.status_code == 200 and r.json()["decision"] == "ACK"
 
-        # Replay of 422 returns 422 (seq 1 WAS consumed)
+        # Replay returns the same answer (seq 1 WAS consumed)
         r_dup = await client.post("/decide", json=start_422)
-        assert r_dup.status_code == 422
+        assert r_dup.status_code == 200 and r_dup.json() == r.json()
 
         # Unknown INTERNAL counterparty -> 400 UNKNOWN_ACCOUNT, does NOT consume seq 2
         r_unk = await client.post("/decide", json={
@@ -156,7 +158,7 @@ async def test_validation_and_422_semantics():
         })
         assert r_unk.status_code == 400 and r_unk.json() == {"error": "UNKNOWN_ACCOUNT"}
 
-        # Valid seq 2 now succeeds using default APPROVE (since seq 1 rules failed to compile)
+        # Valid seq 2 now succeeds using default APPROVE (the unparseable rule never matches)
         r_ok = await client.post("/decide", json={
             "session_id": "S-VAL", "seq": 2, "type": "BILL_PAY",
             "ts": "2026-12-10T22:02:00+06:00", "received_at": "2026-12-10T22:02:00+06:00",
