@@ -359,3 +359,27 @@ async def test_traffic_log_endpoint(tmp_path, monkeypatch):
         assert all_entries["total"] == 2 and all_entries["entries"][0]["raw"] == "{bad"
         dl = await client.get("/logs/download?token=secret")
         assert dl.status_code == 200 and len(dl.text.strip().splitlines()) == 2
+
+
+def _norm_cond(c):
+    if "all" in c or "any" in c:
+        k = "all" if "all" in c else "any"
+        kids = []
+        for x in c[k]:
+            n = _norm_cond(x)
+            kids += n[k] if k in n else [n]
+        if len(kids) == 1:
+            return kids[0]
+        return {k: sorted(kids, key=lambda z: json.dumps(z, sort_keys=True))}
+    if "not" in c:
+        return {"not": _norm_cond(c["not"])}
+    return {"fact": c["fact"], "op": c["op"], "value": None if c["op"] == "is_missing" else c.get("value")}
+
+
+@pytest.mark.parametrize("case", json.loads(Path("tests/data/rule_phrasings.json").read_text(encoding="utf-8")))
+def test_rule_phrasings(case):
+    """Spec-style rule texts (Rule Language §1.7) written independently of the compiler."""
+    r = compile_rule_text({"id": "X", "priority": 1, "enabled": True, "text": case["text"]})
+    e = case["expected"]
+    assert (r.decision, r.reason, r.freeze, r.stop) == (e["decision"], e["reason"], bool(e.get("freeze", False)), e["stop"])
+    assert _norm_cond(r.when) == _norm_cond(e["when"])

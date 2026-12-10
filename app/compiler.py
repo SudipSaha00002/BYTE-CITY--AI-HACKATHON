@@ -124,11 +124,16 @@ def _extract_outcome(text: str) -> tuple[str, str, str, bool, bool]:
     if cur:
         segments.append("".join(cur))
 
-    cleaned = [_clean_condition_segment(s) for s in segments]
-    cleaned = [s for s in cleaned if s]
-    if not cleaned:
+    pairs = [(seg, _clean_condition_segment(seg)) for seg in segments]
+    pairs = [(raw, c) for raw, c in pairs if c]
+    if not pairs:
         raise CompilationError("Cannot locate condition")
-    cond_text = max(cleaned, key=len)
+    raw, cond_text = max(pairs, key=lambda p: len(p[1]))
+    if raw.lstrip().startswith(":"):
+        # "Three things together mean we hold it ...: a, b, and c" - the header was cut off.
+        head = text[: text.find(raw)]
+        kind = "any one of these" if re.search(r"\b(?:either|any|at\s+least\s+one|one\s+of|enough)\b", head, re.I) else "all of these"
+        cond_text = kind + ": " + cond_text
     return cond_text, decision, reason, freeze, stop
 
 
@@ -191,7 +196,7 @@ _NOUN = (
     r"(?:transfers?|(?:mfs\s+)?cash-?outs?|card\s+payments?|bill\s+payments?|logins?|log-?ins?"
     r"|device\s+changes?|password\s+resets?|sim\s+swaps?|salary\s+credits?|incoming\s+remittances?)"
 )
-_NOT_BOOL_OR = r"(?!more\b|less\b|null\b|" + _NOUN + r")"
+_NOT_BOOL_OR = r"(?!more\b|less\b|null\b|not\b|greater\b|fewer\b|higher\b|lower\b|" + _NOUN + r")"
 _OR_SEP = r",?\s+\bor\b\s+" + _NOT_BOOL_OR
 _AND_SEP = r",?\s+\band\b\s+(?!" + _NOUN + r")"
 
@@ -216,14 +221,141 @@ def _unprotect(text: str) -> str:
     return text.replace("\x01", "or").replace("\x02", "and").replace("\x03", ",")
 
 
+_HEADER_RE = re.compile(r'^(?P<h>[^:"\u201c]{1,90}?)\s*:\s*(?P<body>.+)$', re.I | re.S)
+_HEADER_WORDS = re.compile(r"\b(?:things|these|following|conditions|all|both|any|either)\b", re.I)
+_LEAF_COLON = re.compile(r"\b(?:contains?|(?:is|are|was|were)\s+(?:any\s+)?one\s+of|none\s+of|ignoring|regardless|equal|than)\b", re.I)
+_NESTED_HEADER_RE = re.compile(
+    r"\b(?:all\s+of\s+these|any\s+(?:one\s+)?of\s+these|both\s+of\s+these|either\s+of\s+these|at\s+least\s+one\s+of\s+these"
+    r"|all\s+(?:\w+\s+)?of\s+the\s+following|any\s+of\s+the\s+following|\w+\s+things)\b(?P<rest>[^:\"\u201c]{0,40}):",
+    re.I,
+)
+_TAIL = "zzgroupzz"
+
+
+def _find_nested_header(s: str, start: int) -> Optional[int]:
+    for m in _NESTED_HEADER_RE.finditer(s):
+        if m.start() < start:
+            continue
+        if _LEAF_COLON.search(m.group(0)) or re.search(r"\bcontains?\s*$", s[: m.start()], re.I):
+            continue
+        return m.start()
+    return None
+
+
+def _subst_tail(tree: Any, sub: dict[str, Any]) -> tuple[Any, bool]:
+    if isinstance(tree, dict):
+        if tree.get("__tail__"):
+            return sub, True
+        found = False
+        out: dict[str, Any] = {}
+        for k, v in tree.items():
+            if isinstance(v, list):
+                nv = []
+                for x in v:
+                    y, f = _subst_tail(x, sub)
+                    found = found or f
+                    nv.append(y)
+                out[k] = nv
+            elif isinstance(v, dict):
+                y, f = _subst_tail(v, sub)
+                found = found or f
+                out[k] = y
+            else:
+                out[k] = v
+        return out, found
+    return tree, False
+_GROUP_START = re.compile(r"^(?:both|either|all\s+of|any\s+(?:one\s+)?of|at\s+least\s+one|it\s+is\s+not\s+the\s+case|\w+\s+things)\b", re.I)
+
+
+def _list_header(s: str) -> Optional[tuple[str, str]]:
+    """'three things come together: a, b, and c' -> ('all', 'a, b, and c')."""
+    m = _HEADER_RE.match(s)
+    if not m:
+        return None
+    h = m.group("h")
+    if not _HEADER_WORDS.search(h) or _LEAF_COLON.search(h):
+        return None
+    kind = "any" if re.search(r"\b(?:either|any|at\s+least\s+one|one\s+of|enough)\b", h, re.I) else "all"
+    return kind, m.group("body")
+
+
+def _has_op(piece: str) -> bool:
+    masked = _mask_quotes(piece)
+    return any(rx.search(masked) for _, rx in _OPS)
+
+
+def _is_condition_like(piece: str) -> bool:
+    if _TAIL in piece:
+        return True
+    p = re.sub(r"^(?:and|or|both|either)\s+", "", piece.strip(), flags=re.I)
+    if _GROUP_START.match(piece.strip()):
+        return True
+    fact, _, has_implied = _recognise(_unprotect(p), True)
+    if fact is None:
+        return False
+    if fact == "__unknown__" and not re.match(
+        r"^(?:the|this|that|their|its|it'?s|it|they|a|an|whether|what|how|where|who|whoever)\b", p.strip(), re.I
+    ):
+        return False
+    return has_implied or _has_op(_unprotect(p))
+
+
+def _split_list(body: str, conj: str) -> list[str]:
+    """Split a spoken list on top-level commas/semicolons; glue back pieces that are not conditions."""
+    raw = _split_top_level(body, r"(?:,|;)\s+(?:" + conj + r"\s+)?(?![\"\u201c]|ignoring\b|regardless\b|-?\d)")
+    pieces: list[str] = []
+    cur: Optional[str] = None
+    for r in raw:
+        if cur is None:
+            cur = r
+            continue
+        r_body = _unprotect(re.sub(r"^(?:and|or)\s+", "", r.strip(), flags=re.I))
+        modifier = bool(re.match(r"^(?:skipping|ignoring|excluding|including|not\b|without|with\b|counting|leaving|this\s+one|successful|regardless|plus|except)", r_body, re.I))
+        subject_start = bool(re.match(r"^(?:the|this|that|their|its|it'?s|it|they|a|an|both|either|all|any|at\s+least|none|no|every|whoever|someone|there|whether|what|how|where|who)\b", r_body, re.I))
+        starts_new = not modifier and (_is_condition_like(r) or (subject_start and _recognise(r_body, True)[0] is not None))
+        list_value = bool(re.search(r"\b(?:one|none)\s+of(?:\s+these)?\s*:?\s*[^,]*$", _unprotect(cur), re.I)) and not _has_op(_unprotect(r))
+        other = "or" if conj == "and" else "and"
+        continues_group = bool(re.match(r"^" + other + r"\b", r.strip(), re.I))
+        if _is_condition_like(cur) and starts_new and not list_value and not continues_group:
+            pieces.append(cur)
+            cur = r
+        else:
+            cur = cur + ", " + r
+    if cur is not None:
+        pieces.append(cur)
+    if len(pieces) == 1:
+        sep = _AND_SEP if conj == "and" else _OR_SEP
+        pieces = _split_top_level(body, sep)
+    out = []
+    for p in pieces:
+        p = re.sub(r"^" + conj + r"\s+", "", p.strip(" ,;"), flags=re.I)
+        if p:
+            out.append(p)
+    return out
+
+
 def _parse_condition(text: str) -> dict[str, Any]:
     s = text.strip(" ,.;")
     if not s:
         return dict(UNKNOWN_LEAF)
+    if re.fullmatch(r"(?:(?:and|or|both|either)\s+)*" + _TAIL, s, re.I):
+        return {"__tail__": True}
 
-    if re.search(r"\ball\s+of\s+an\s+empty\s+(?:list|group)\s+of\s+conditions", s, re.I) and len(s) < 120:
+    # A spoken list nested after other conditions runs to the end of the text:
+    # parse the head with a placeholder, then put the nested list in its place.
+    hdr0 = _list_header(s)
+    body_start = (len(s) - len(hdr0[1])) if hdr0 else 0
+    p = _find_nested_header(s, body_start + 1)
+    if p is not None and p > 0:
+        head = s[:p].rstrip() + " " + _TAIL
+        tree = _parse_condition(head)
+        sub = _parse_condition(s[p:])
+        out, found = _subst_tail(tree, sub)
+        return out if found else {"all": [tree, sub]}
+
+    if re.match(r"^all\s+of\s+an\s+empty\s+(?:list|group)\s+of\s+conditions(?:\s+(?:are|is)\s+met|\s+holds?)?(?:\s*,\s*which\s+is\s+always\s+true)?$", s, re.I):
         return {"all": []}
-    if re.search(r"\bany\s+(?:one\s+)?of\s+an\s+empty\s+(?:list|group)\s+of\s+conditions", s, re.I) and len(s) < 120:
+    if re.match(r"^any\s+(?:one\s+)?of\s+an\s+empty\s+(?:list|group)\s+of\s+conditions(?:\s+(?:is|are)\s+met|\s+holds?)?(?:\s*,\s*which\s+is\s+never\s+true)?$", s, re.I):
         return {"any": []}
 
     # "X, and on top of both of those Y"
@@ -231,62 +363,41 @@ def _parse_condition(text: str) -> dict[str, Any]:
     if len(top) > 1:
         return {"all": [_parse_condition(p) for p in top]}
 
-    # Negation over a whole spoken group: "it is not the case that all of these: a, b, and c"
-    m_not_group = re.match(
-        r"^it\s+is\s+not\s+the\s+case\s+that\s+((?:all\s+of\s+these|any\s+(?:one\s+)?of\s+these|\w+\s+things[^:]*)\s*:.+)$",
-        s, re.I,
-    )
-    if m_not_group:
-        return {"not": _parse_condition(m_not_group.group(1))}
+    # Negation over a whole spoken group
+    m_not = re.match(r"^it\s+is\s+not\s+the\s+case\s+that\s+(.+)$", s, re.I | re.S)
+    if m_not and _list_header(m_not.group(1)):
+        return {"not": _parse_condition(m_not.group(1))}
 
-    # A top-level ", and" binds looser than "it is not the case that" (which covers one group).
-    early_and = _split_top_level(s, r",\s+\band\b\s+(?!" + _NOUN + r")")
-    if len(early_and) > 1 and not re.match(
-        r"^(?:all\s+of\s+these|any\s+(?:one\s+)?of\s+these|at\s+least\s+one\s+of\s+these|\w+\s+things[^:]*|all\s+(?:\w+\s+)?of\s+the\s+following|any\s+of\s+the\s+following)\s*:", s, re.I
-    ):
-        return {"all": [_parse_condition(p) for p in early_and]}
+    # Spoken lists with a header
+    hdr = _list_header(s)
+    if hdr:
+        kind, body = hdr
+        parts = _split_list(body, "or" if kind == "any" else "and")
+        if len(parts) == 1:
+            return _parse_condition(parts[0]) if parts[0] != s else _parse_leaf(_unprotect(parts[0]))
+        return {kind: [_parse_condition(p) for p in parts]}
 
-    m_not = re.match(r"^it\s+is\s+not\s+the\s+case\s+that\s+(.+)$", s, re.I)
+    # A top-level ", and" list binds loosest (Oxford-comma lists included).
+    if len(_split_top_level(s, r",\s+\band\b\s+(?!" + _NOUN + r")")) > 1:
+        parts = _split_list(s, "and")
+        if len(parts) > 1:
+            return {"all": [_parse_condition(p) for p in parts]}
+
     if m_not:
         return {"not": _parse_condition(m_not.group(1))}
 
-    # Spoken lists: "three things come together: a, b, and c" / "all of these: ..."
-    m_all_colon = re.match(
-        r"^(?:all\s+of\s+these(?:\s+(?:are\s+true|hold|together))?|(?:\w+\s+things(?:\s+(?:come\s+together|are\s+(?:all\s+)?true|all\s+hold|hold))?)|all\s+(?:\w+\s+)?of\s+the\s+following)\s*:\s*(.+)$",
-        s,
-        re.I,
-    )
-    if m_all_colon:
-        parts = _split_top_level(m_all_colon.group(1), r"(?:,|;)\s+(?:and\s+)?(?![\"\u201c]|ignoring\b|regardless\b|-?\d)")
-        if len(parts) == 1:
-            parts = _split_top_level(m_all_colon.group(1), _AND_SEP)
-        return {"all": [_parse_condition(p) for p in parts]}
-
-    m_any_colon = re.match(r"^(?:any\s+(?:one\s+)?of\s+these|at\s+least\s+one\s+of\s+these|any\s+of\s+the\s+following|one\s+of\s+these\s+things)\s*:\s*(.+)$", s, re.I)
-    if m_any_colon:
-        parts = _split_top_level(m_any_colon.group(1), r"(?:,|;)\s+(?:or\s+)?(?![\"\u201c]|ignoring\b|regardless\b|-?\d)")
-        if len(parts) == 1:
-            parts = _split_top_level(m_any_colon.group(1), _OR_SEP)
-        return {"any": [_parse_condition(p) for p in parts]}
-
-    # Top-level ", and " (comma-separated conjunction) before either/both
-    and_parts = _split_top_level(s, r",\s+\band\b\s+(?!" + _NOUN + r")")
-    if len(and_parts) > 1:
-        return {"all": [_parse_condition(p) for p in and_parts]}
-
-    m_either = re.match(r"^either\s+(.+)$", s, re.I)
+    m_either = re.match(r"^either\s+(.+)$", s, re.I | re.S)
     if m_either:
         or_parts = _split_top_level(m_either.group(1), _OR_SEP)
         if len(or_parts) > 1:
             return {"any": [_parse_condition(p) for p in or_parts]}
 
-    m_both = re.match(r"^both\s+(.+)$", s, re.I)
+    m_both = re.match(r"^both\s+(.+)$", s, re.I | re.S)
     if m_both:
         b_parts = _split_top_level(m_both.group(1), _AND_SEP)
         if len(b_parts) > 1:
             return {"all": [_parse_condition(p) for p in b_parts]}
 
-    # Comma-only conjunction "a, b" (no connective) is a conjunction too.
     plain_and = _split_top_level(s, _AND_SEP)
     has_bool_or = len(_split_top_level(s, _OR_SEP)) > 1
     if len(plain_and) > 1 and not has_bool_or:
@@ -299,7 +410,7 @@ def _parse_condition(text: str) -> dict[str, Any]:
     if len(plain_and) > 1:
         return {"all": [_parse_condition(p) for p in plain_and]}
 
-    return _parse_leaf(_unprotect(s))
+    return _parse_leaf(_unprotect(re.sub(r"^(?:both|either)\s+", "", s, flags=re.I)))
 
 
 # ---------------------------------------------------------------------------
@@ -421,6 +532,13 @@ _INCLUDE_CUR_RE = re.compile(
 )
 
 
+_EXCLUDE_CUR_RE = re.compile(
+    r"not\s+counting|not\s+counted|isn't\s+counted|is\s+not\s+counted|excluding|without\s+(?:counting\s+)?(?:this|the\s+current)"
+    r"|does\s+not\s+count|doesn't\s+count|other\s+than\s+this|leaving\s+out"
+)
+_INCLUDE_CUR_RE2 = re.compile(r"(?:current|this)\s+(?:\w+\s+)?(?:is\s+)?(?:also\s+)?counted|also\s+counted|counted\s+(?:too|as\s+well)|counting\s+the\s+current|current\s+\w+\s+included")
+
+
 def _window(t: str) -> Optional[int]:
     m = re.search(r"(\d+)\s+minutes?\s+(?:before|prior|preceding|leading\s+up|up\s+to)", t)
     if m:
@@ -438,7 +556,7 @@ def _feature(t: str) -> Optional[str]:
         types |= _OUT4
     win = _window(t)
     out4 = _OUT4 <= types
-    include_cur = bool(_INCLUDE_CUR_RE.search(t))
+    include_cur = bool(_INCLUDE_CUR_RE.search(t) or _INCLUDE_CUR_RE2.search(t)) and not _EXCLUDE_CUR_RE.search(t)
     failed = bool(re.search(r"\bfail(?:ed|ing|s|ure|ures)?\b|\bunsuccessful\b|\bdid\s+not\s+work\b|\bdidn't\s+work\b|\bwrong\b", t))
     succeeded = bool(re.search(r"\bsuccess(?:ful|fully)?\b|\bsucceeded\b|\bworked\b", t)) and not failed
     since = bool(re.search(r"minutes?\s+(?:since|ago|have\s+passed|had\s+passed|passed|elapsed)|since\s+the|how\s+(?:many|long)|whole\s+minutes", t))
@@ -447,9 +565,9 @@ def _feature(t: str) -> Optional[str]:
     if win is None:
         if re.search(r"\bmemo\b", t) and (latest or "earlier" in t):
             return "f.last_out_memo" if "MFS_CASHOUT" in types else "f.last_memo"
-        if re.search(r"\bmethod\b|\bhow\b.*\breset\b|\breset\s+(?:by|via|through)\b", t) and "PASSWORD_RESET" in types and not since:
+        if latest and re.search(r"\bmethod\b|\bhow\b.*\breset\b|\breset\s+(?:by|via|through)\b", t) and "PASSWORD_RESET" in types and not since:
             return "f.last_reset_method"
-        if re.search(r"\bnew\s+device\b", t) and "DEVICE_CHANGE" in types and not since:
+        if (latest or "earlier" in t) and re.search(r"\bnew\s+device\b|switched\s+to|moved\s+to|changed\s+to|device\s+after|ended\s+up\s+on", t) and "DEVICE_CHANGE" in types and not since:
             return "f.new_device"
         if since or re.search(r"\bminutes?\b", t):
             if "SIM_SWAP" in types:
@@ -552,6 +670,10 @@ def _builtin_or_field(t: str, has_value: bool) -> tuple[Optional[str], Any]:
     if re.search(r"(?:already|previously|has|have)\s+paid\s+(?:this\s+payee|them|before)|known\s+payee|existing\s+payee", t):
         return "counterparty.is_new", False
 
+    m = re.search(r"\b(?:it'?s|it\s+is|this\s+is|the\s+event\s+is|the\s+event\s+type\s+is)\s+(?:an?\s+)(transfer|mfs\s+cash-?out|cash-?out|card\s+payment|bill\s+payment|login|sim\s+swap|device\s+change|password\s+reset|salary\s+credit|incoming\s+remittance|analyst\s+verdict|beneficiary\s+add)\s*$", t.strip(" .,"))
+    if m:
+        return "event.type", _enum_word(m.group(1))
+
     # --- txn built-ins ---
     if re.search(r"percent|percentage|%", t) and re.search(r"average|monthly", t):
         return "txn.amount_pct_of_monthly_avg", NO
@@ -607,7 +729,7 @@ def _builtin_or_field(t: str, has_value: bool) -> tuple[Optional[str], Any]:
         return "event.biller_category", NO
     if re.search(r"source\s+country|remittance\s+came\s+from|sent\s+from\s+abroad|country\s+(?:it|the\s+remittance)\s+came", t):
         return "event.source_country", NO
-    if re.search(r"who\s+paid\s+the\s+salary|salary\s+source|source\s+of\s+the\s+salary|\bemployer\b|\bsource\b", t):
+    if re.search(r"paid\s+the\s+salary|salary\s+(?:came|was\s+paid|payer)|who\s+paid\s+the\s+salary|salary\s+source|source\s+of\s+the\s+salary|\bemployer\b|\bsource\b", t):
         return "event.source", NO
     if re.search(r"reset\s+method|how\s+the\s+password\s+was\s+reset|\bmethod\b", t):
         return "event.method", NO
@@ -670,6 +792,9 @@ def _recognise(subject: str, has_value: bool) -> tuple[Optional[str], Any, bool]
     feat = _feature(t)
     if feat:
         return feat, None, False
+    if _window(t) is not None:
+        # A count/sum over a window the keyword table does not define: a missing fact.
+        return "__unknown__", None, False
     fact, implied = _builtin_or_field(t, has_value)
     if fact is None:
         return None, None, False
@@ -694,8 +819,8 @@ _OPS: list[tuple[str, re.Pattern[str]]] = [
     ("neq", re.compile(r"\b(?:is\s+not\s+equal\s+to|is\s+something\s+other\s+than|is\s+anything\s+other\s+than|is\s+different\s+from|does\s+not\s+equal|doesn't\s+equal|is\s+not)\s+(?P<v>.*)$", re.I)),
     ("gte", re.compile(r"\b(?:at\s+least|no\s+(?:less|fewer)\s+than|a\s+minimum\s+of)\s+" + _NUM + r"|" + _NUM + _UNIT + r"\s+or\s+(?:more|greater|higher|above|longer|later)\b", re.I)),
     ("lte", re.compile(r"\b(?:no\s+more\s+than|at\s+most|a\s+maximum\s+of|not\s+more\s+than)\s+" + _NUM + r"|" + _NUM + _UNIT + r"\s+or\s+(?:less|fewer|lower|below|sooner|earlier|under)\b", re.I)),
-    ("gt", re.compile(r"\b(?:more\s+than|greater\s+than|higher\s+than|larger\s+than|bigger\s+than|longer\s+than|exceeds?|exceeding)\s+" + _NUM, re.I)),
-    ("lt", re.compile(r"\b(?:less\s+than|fewer\s+than|lower\s+than|smaller\s+than|shorter\s+than)\s+" + _NUM, re.I)),
+    ("gt", re.compile(r"(?<!no\s)(?<!not\s)\b(?:more\s+than|greater\s+than|higher\s+than|larger\s+than|bigger\s+than|longer\s+than|exceeds?|exceeding)\s+" + _NUM, re.I)),
+    ("lt", re.compile(r"(?<!no\s)(?<!not\s)\b(?:less\s+than|fewer\s+than|lower\s+than|smaller\s+than|shorter\s+than)\s+" + _NUM, re.I)),
     ("eq", re.compile(r"\b(?i:is\s+equal\s+to|equals?|is\s+exactly|exactly|is|was|are|were)\s+(?P<v>(?i:the\s+(?:number|string)\s+)?(?:-?\d+\b|[\"“][^\"”]*[\"”]|(?i:true|false|null)\b|[A-Z][A-Z0-9_+\-]+\b).*)$")),
 ]
 
@@ -748,6 +873,9 @@ def _parse_leaf(clause: str) -> dict[str, Any]:
             return dict(UNKNOWN_LEAF)
         if has_implied:
             return {"fact": fact, "op": "eq", "value": implied}
+        q = _QUOTE_RE.search(s)
+        if q:
+            return {"fact": fact, "op": "eq", "value": q.group(1)}
         # A bare boolean statement ("the payee is new")
         return {"fact": fact, "op": "eq", "value": True}
 
